@@ -16,6 +16,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -92,7 +93,6 @@ static void DisplaySortProgress(SortProgress_t& p)
 /// Sort one tree into detector histograms, updating optional progress counters.
 void SortSimulationTree(const char* fileName, const char* treeName, const char* outFileName, SortProgress_t* progress)
 {
-    ROOT::EnableImplicitMT();
     TH1::AddDirectory(false); // histograms are owned/written explicitly; avoids thread-unsafe directory registration
 
     // Probe the tree for its branch layout
@@ -155,6 +155,16 @@ void SortSimulationTree(const char* fileName, const char* treeName, const char* 
     }
     probeFile->Close();
 
+    // Crystal branch indices for each add-back histogram, computed once and only read by the worker tasks
+    std::vector<std::pair<TH1D*, std::vector<size_t>>> addbackCrystals;
+    for (const auto& [detectorName, hist] : addbackHists)
+    {
+        std::vector<size_t> crystals;
+        for (const auto& xtalName : detectorXtals.at(detectorName))
+            crystals.push_back(std::find(branchNames.begin(), branchNames.end(), xtalName) - branchNames.begin());
+        addbackCrystals.emplace_back(hist, std::move(crystals));
+    }
+
     // Second pass: fill histograms in parallel; each task fills private histograms and merges them under a lock
     if (progress)
     {
@@ -168,16 +178,14 @@ void SortSimulationTree(const char* fileName, const char* treeName, const char* 
 
     auto process = [&](TTreeReader& reader) {
         std::vector<std::unique_ptr<TTreeReaderValue<Double_t>>> values;
-        std::map<std::string, size_t>                            index;
         std::vector<TH1D*>                                       localXtal;
         for (const auto& name : branchNames)
         {
-            index[name] = values.size();
             values.emplace_back(new TTreeReaderValue<Double_t>(reader, name.c_str()));
             localXtal.push_back(makeHist(name, name));
         }
-        std::map<std::string, TH1D*> localAddback;
-        for (const auto& detPair : addbackHists) localAddback[detPair.first] = makeHist(detPair.second->GetName(), detPair.second->GetTitle());
+        std::vector<TH1D*> localAddback;
+        for (const auto& [hist, crystals] : addbackCrystals) localAddback.push_back(makeHist(hist->GetName(), hist->GetTitle()));
 
         Long64_t pending = 0;
         auto     flush   = [&]() {
@@ -192,15 +200,15 @@ void SortSimulationTree(const char* fileName, const char* treeName, const char* 
             for (size_t i = 0; i < values.size(); ++i) localXtal[i]->Fill(**values[i]);
 
             // Add-back histograms (event-by-event summation)
-            for (auto& ab : localAddback)
+            for (size_t i = 0; i < localAddback.size(); ++i)
             {
                 Double_t addbackEnergy = 0;
-                for (const auto& xtalName : detectorXtals[ab.first])
+                for (size_t crystal : addbackCrystals[i].second)
                 {
-                    Double_t v = **values[index[xtalName]];
+                    const Double_t v = **values[crystal];
                     if (std::isfinite(v) && v > kAddbackThreshold) addbackEnergy += v;
                 }
-                if (addbackEnergy > 0) ab.second->Fill(addbackEnergy); // Only fill if there's a valid energy
+                if (addbackEnergy > 0) localAddback[i]->Fill(addbackEnergy); // Only fill if there's a valid energy
             }
 
             if (++pending >= 1000) flush();
@@ -209,9 +217,9 @@ void SortSimulationTree(const char* fileName, const char* treeName, const char* 
 
         std::lock_guard<std::mutex> lock(mergeMutex);
         for (size_t i = 0; i < branchNames.size(); ++i) xtalHists[branchNames[i]]->Add(localXtal[i]);
-        for (auto& ab : localAddback) addbackHists[ab.first]->Add(ab.second);
+        for (size_t i = 0; i < localAddback.size(); ++i) addbackCrystals[i].first->Add(localAddback[i]);
         for (auto h : localXtal) delete h;
-        for (auto& ab : localAddback) delete ab.second;
+        for (auto h : localAddback) delete h;
     };
 
     ROOT::TTreeProcessorMT processor(fileName, treeName);
@@ -323,11 +331,8 @@ void SortSimulationTrees(const char* directoryName, const char* outDirectoryName
     barThread.join();
 }
 
-// Statistical (sqrt(N)) and 5% systematic simulation uncertainty, added in quadrature
-static const Double_t kSimulatedGammas = 1e7;
-
 ////////////////////////////////////////////////////////////////////////////////
-/// Combine counting statistics and the simulation's 5% systematic error.
+/// Combine counting statistics (sqrt(N)) and the simulation's 5% systematic error in quadrature.
 static Double_t CalculateSimulationCountError(Double_t counts)
 {
     const Double_t systematic = 0.05 * counts;
@@ -336,9 +341,10 @@ static Double_t CalculateSimulationCountError(Double_t counts)
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Extract full-energy peaks and write simulation efficiency graphs and CSV data.
-void CreateSimulationEfficiencyCurves(const char* directoryName, const char* outFileName)
+void CreateSimulationEfficiencyCurves(const char* directoryName, const char* outFileName, const char* csvFilename,
+                                      double primaries)
 {
-    std::regex                                                        gammaFilePattern("gamma\\.([0-9.]+).hists.root$");
+    std::regex                                                        gammaFilePattern(R"(^gamma\.(\d{5})\.hists\.root$)");
     std::map<std::string, std::vector<std::pair<Double_t, Double_t>>> histogramData; // hist_name -> (energy, bin_content)
     std::map<Double_t, std::string>                                   energyFileMap; // energy -> file path
 
@@ -352,7 +358,7 @@ void CreateSimulationEfficiencyCurves(const char* directoryName, const char* out
         std::string filename = entry.path().filename().string();
         std::smatch match;
 
-        if (std::regex_search(filename, match, gammaFilePattern))
+        if (std::regex_match(filename, match, gammaFilePattern))
         {
             Double_t energy       = std::stod(match[1].str());
             energyFileMap[energy] = entry.path().string();
@@ -432,8 +438,8 @@ void CreateSimulationEfficiencyCurves(const char* directoryName, const char* out
 
         for (size_t i = 0; i < sortedData.size(); ++i)
         {
-            graph->SetPoint(i, sortedData[i].first, sortedData[i].second / kSimulatedGammas);
-            graph->SetPointError(i, 0, CalculateSimulationCountError(sortedData[i].second) / kSimulatedGammas);
+            graph->SetPoint(i, sortedData[i].first, sortedData[i].second / primaries);
+            graph->SetPointError(i, 0, CalculateSimulationCountError(sortedData[i].second) / primaries);
         }
 
         // Save TGraph to a ROOT file
@@ -450,15 +456,8 @@ void CreateSimulationEfficiencyCurves(const char* directoryName, const char* out
     std::cout << "Efficiency curves created successfully!" << std::endl;
 
     // Write CSV output
-    std::string csvFilename = std::string(outFileName);
-    size_t      dotPos      = csvFilename.rfind('.');
-    if (dotPos != std::string::npos)
-        csvFilename = csvFilename.substr(0, dotPos) + ".csv";
-    else
-        csvFilename += ".csv";
-
     std::ofstream csvFile(csvFilename);
-    if (!csvFile) throw std::runtime_error("Cannot create CSV: " + csvFilename);
+    if (!csvFile) throw std::runtime_error(std::string("Cannot create CSV: ") + csvFilename);
     csvFile << "energy,detector,area_type,area,error,efficiency,efficiency_error\n";
 
     for (const auto& histPair : histogramData)
@@ -480,10 +479,10 @@ void CreateSimulationEfficiencyCurves(const char* directoryName, const char* out
             area_type = "single";
         }
 
-        for (const auto& point : histPair.second) { csvFile << point.first << "," << detector << "," << area_type << "," << point.second << "," << CalculateSimulationCountError(point.second) << "," << point.second / kSimulatedGammas << "," << CalculateSimulationCountError(point.second) / kSimulatedGammas << "\n"; }
+        for (const auto& point : histPair.second) { csvFile << point.first << "," << detector << "," << area_type << "," << point.second << "," << CalculateSimulationCountError(point.second) << "," << point.second / primaries << "," << CalculateSimulationCountError(point.second) / primaries << "\n"; }
     }
 
     csvFile.close();
-    if (!csvFile) throw std::runtime_error("Error writing CSV: " + csvFilename);
+    if (!csvFile) throw std::runtime_error(std::string("Error writing CSV: ") + csvFilename);
     std::cout << "CSV data written to: " << csvFilename << std::endl;
 }

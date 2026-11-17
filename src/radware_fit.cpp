@@ -13,10 +13,11 @@ namespace EfficiencyPlots {
 
 namespace {
 /// Calculate the one-sigma covariance band for the fitted RadWare parameters.
-std::unique_ptr<TGraphErrors> MakeRadwareUncertainty(const TF1& function, const TFitResult& result)
+std::unique_ptr<TGraphErrors> MakeRadwareUncertainty(const TF1& function, const TFitResult& result, int& skipped)
 {
     constexpr int n = 501;
-    auto band = std::make_unique<TGraphErrors>(n);
+    auto band = std::make_unique<TGraphErrors>();
+    skipped   = 0;
     const std::string name = std::string(function.GetName()) + "_uncertainty";
     band->SetName(name.c_str());
     band->SetTitle(name.c_str());
@@ -29,7 +30,11 @@ std::unique_ptr<TGraphErrors> MakeRadwareUncertainty(const TF1& function, const 
         const double x = std::log(energy / 100.), y = std::log(energy / 1000.);
         const double a = p[0] + p[1] * x + p[2] * x * x;
         const double b = p[3] + p[4] * y + p[5] * y * y;
-        if (!(a > 0) || !(b > 0)) throw std::runtime_error(name + ": nonpositive RadWare branch at " + std::to_string(energy) + " keV");
+        if (!(a > 0) || !(b > 0))
+        {
+            ++skipped;
+            continue;
+        }
         const double value = function.Eval(energy);
         const double h = std::log(value * p[7]);
         const double logRatio = -p[6] * (std::log(a) - std::log(b));
@@ -48,9 +53,11 @@ std::unique_ptr<TGraphErrors> MakeRadwareUncertainty(const TF1& function, const 
             }
         if (!std::isfinite(value) || !std::isfinite(variance) || !std::isfinite(magnitude) ||
             variance < -100 * std::numeric_limits<double>::epsilon() * magnitude)
-            throw std::runtime_error(name + ": invalid propagated covariance at " + std::to_string(energy) + " keV");
-        band->SetPoint(i, energy, value);
-        band->SetPointError(i, 0, std::sqrt(std::max(0., variance)));
+        {
+            ++skipped;
+            continue;
+        }
+        band->AddPointError(energy, value, 0, std::sqrt(std::max(0., variance)));
     }
     return band;
 }
@@ -60,9 +67,6 @@ std::unique_ptr<TGraphErrors> MakeRadwareUncertainty(const TF1& function, const 
 /// Fit the RadWare function on a positive-log efficiency scale.
 RadwareFit_t FitRadwareEfficiency(const Sources_t& sources, const std::string& name, const RadwareFitOptions_t& options)
 {
-    if (!std::isfinite(options.fLowSlope) || !std::isfinite(options.fTurnover) || options.fTurnover <= 0 ||
-        !std::isfinite(options.fScale) || options.fScale < 0)
-        throw std::runtime_error(name + ": invalid fixed RadWare parameters or scale");
     Curve_t points;
     for (const auto& source : sources)
         points.insert(points.end(), source.second.begin(), source.second.end());
@@ -91,9 +95,13 @@ RadwareFit_t FitRadwareEfficiency(const Sources_t& sources, const std::string& n
     const std::string a = "([0]+[1]*" + x + "+[2]*" + x + "*" + x + ")";
     const std::string b = "([3]+[4]*" + y + "+[5]*" + y + "*" + y + ")";
     const std::string formula = "exp(pow(pow(" + a + ",-[6])+pow(" + b + ",-[6]),-1./[6]))/[7]";
-    const double xl = std::log(low / 100.), xh = std::log(high / 100.);
-    const double yl = std::log(low / 1000.), yh = std::log(high / 1000.);
+    // Candidates must have positive branches over the whole plotted range, not only the data.
+    const double displayHigh = std::max(high, 8000.);
+    const double xl = std::log(low / 100.), xh = std::log(displayHigh / 100.);
+    const double yl = std::log(low / 1000.), yh = std::log(displayHigh / 1000.);
+    // Prefer fits that pass every check; keep the best of the rest as a warned fallback.
     RadwareFit_t best{nullptr, TFitResultPtr(-1), nullptr, low, high};
+    RadwareFit_t fallback{nullptr, TFitResultPtr(-1), nullptr, low, high};
     const std::vector<double> slopes = options.fFixLowSlope ? std::vector<double>{options.fLowSlope}
                                                            : std::vector<double>{0.5, 1., 2.5, 5.};
     for (double slope : slopes)
@@ -110,14 +118,14 @@ RadwareFit_t FitRadwareEfficiency(const Sources_t& sources, const std::string& n
         function->SetLineColor(kMagenta + 2);
         function->SetLineWidth(2);
         function->SetNpx(500);
-        TFitResultPtr result = graph.Fit(function.get(), "QSNEX0");
+        TFitResultPtr result = graph.Fit(function.get(), "QSN");
         if (staged && !options.fFixLowSlope)
         {
             function->ReleaseParameter(1);
-            result = graph.Fit(function.get(), "QSNEX0");
+            result = graph.Fit(function.get(), "QSN");
         }
-        if (int(result) != 0 || !result.Get() || !result->IsValid() || result->CovMatrixStatus() < 2 ||
-            !std::isfinite(result->Chi2())) continue;
+        if (!result.Get() || !std::isfinite(result->Chi2())) continue;
+        const bool reliable = int(result) == 0 && result->IsValid() && result->CovMatrixStatus() >= 2;
         const double* p = function->GetParameters();
         const auto highBranch = [p](double v) { return p[3] + p[4] * v + p[5] * v * v; };
         double highMinimum = std::min(highBranch(yl), highBranch(yh));
@@ -126,30 +134,20 @@ RadwareFit_t FitRadwareEfficiency(const Sources_t& sources, const std::string& n
             const double vertex = -p[4] / (2 * p[5]);
             if (vertex > yl && vertex < yh) highMinimum = std::min(highMinimum, highBranch(vertex));
         }
-        if (!std::isfinite(highMinimum) || highMinimum <= 0 ||
-            std::min(p[0] + p[1] * xl, p[0] + p[1] * xh) <= 0) continue;
-        if (!best.fFunction || result->Chi2() < best.fResult->Chi2())
-            best = {std::move(function), result, nullptr, low, high};
+        const bool positive = std::isfinite(highMinimum) && highMinimum > 0 && std::min(p[0] + p[1] * xl, p[0] + p[1] * xh) > 0;
+        auto& slot = reliable && positive ? best : fallback;
+        if (!slot.fFunction || result->Chi2() < slot.fResult->Chi2())
+            slot = {std::move(function), result, nullptr, low, high};
     }
     if (!best.fFunction)
-        throw std::runtime_error(name + ": no converged RadWare fit with reliable covariance and positive branches; "
-                                 "try fixing B, changing G, or providing more data");
-    const double displayHigh = std::max(high, 8000.);
-    const double yhDisplay = std::log(displayHigh / 1000.);
-    const double xhDisplay = std::log(displayHigh / 100.);
-    const double* p = best.fFunction->GetParameters();
-    const auto highBranch = [p](double v) { return p[3] + p[4] * v + p[5] * v * v; };
-    double minimum = std::min(highBranch(yl), highBranch(yhDisplay));
-    if (p[5] > 0)
     {
-        const double vertex = -p[4] / (2 * p[5]);
-        if (vertex > yl && vertex < yhDisplay) minimum = std::min(minimum, highBranch(vertex));
+        if (!fallback.fFunction)
+            throw std::runtime_error(name + ": no RadWare fit produced a result; try fixing B, changing G, or providing more data");
+        best               = std::move(fallback);
+        best.fPassedChecks = false;
     }
-    if (!std::isfinite(minimum) || minimum <= 0 ||
-        std::min(p[0] + p[1] * xl, p[0] + p[1] * xhDisplay) <= 0)
-        throw std::runtime_error(name + ": fitted RadWare function is invalid between the data and 8000 keV");
     best.fFunction->SetRange(low, displayHigh);
-    best.fUncertainty = MakeRadwareUncertainty(*best.fFunction, *best.fResult);
+    best.fUncertainty = MakeRadwareUncertainty(*best.fFunction, *best.fResult, best.fBandOmitted);
     return best;
 }
 

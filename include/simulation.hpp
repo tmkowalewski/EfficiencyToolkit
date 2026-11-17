@@ -28,7 +28,8 @@ void SortSimulationTree(const char *fileName, const char *treeName, const char *
                         SortProgress_t *progress = nullptr);
 /// Sort every matching simulation tree in a directory.
 void SortSimulationTrees(const char *directoryName, const char *outputDirectory, const char *treeName);
-/// Extract simulated efficiency curves and a CSV from detector histograms.
-void CreateSimulationEfficiencyCurves(const char *directoryName, const char *outputFile);
+/// Extract simulated efficiency curves and a CSV from detector histograms, given the primaries per energy.
+void CreateSimulationEfficiencyCurves(const char *directoryName, const char *outputFile, const char *csvFile,
+                                      double primaries);
 
 #endif

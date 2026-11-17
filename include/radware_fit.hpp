@@ -16,6 +16,8 @@ struct RadwareFit_t {
    TFitResultPtr fResult;
    std::unique_ptr<TGraphErrors> fUncertainty;
    double fDataMin, fDataMax;
+   bool fPassedChecks = true; ///< false if no candidate had a reliable covariance and positive branches
+   int fBandOmitted = 0;      ///< uncertainty-band energies skipped as non-positive or invalid
 };
 
 /// Fit combined source points with RadWare's efficiency parameterization.

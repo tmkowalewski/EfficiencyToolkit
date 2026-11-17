@@ -100,50 +100,70 @@ size_t FindColumn(const std::map<std::string, size_t>& columns, const std::strin
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+/// Read a CSV's header and non-blank rows, rejecting rows with the wrong field count.
+CSVTable_t ReadCSV(const std::string& path, const std::string& description)
+{
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open " + description + ": " + path);
+    std::ostringstream content;
+    content << input.rdbuf();
+    if (input.bad()) throw std::runtime_error("Cannot read " + description + ": " + path);
+    CSVTable_t table;
+    table.fContent = content.str();
+    std::istringstream lines(table.fContent);
+    std::string        line;
+    if (!std::getline(lines, line)) throw std::runtime_error("Empty " + description + ": " + path);
+    table.fHeader  = ParseCSVRow(line);
+    table.fColumns = BuildColumnIndex(table.fHeader);
+    for (size_t row = 2; std::getline(lines, line); ++row)
+    {
+        if (TrimWhitespace(line).empty()) continue;
+        const auto context = path + ":" + std::to_string(row);
+        auto       values  = ParseCSVRow(line);
+        if (values.size() != table.fHeader.size()) throw std::runtime_error("Wrong number of fields in " + context);
+        table.fRows.emplace_back(context, std::move(values));
+    }
+    return table;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 /// Sort points by energy and reject duplicate energies.
-void SortCurveByEnergy(Curve_t& curve)
+void SortCurveByEnergy(Curve_t& curve, const std::string& context)
 {
     std::sort(curve.begin(), curve.end(), [](const Point_t& a, const Point_t& b) { return a.fEnergy < b.fEnergy; });
     for (size_t i = 1; i < curve.size(); ++i)
-        if (curve[i - 1].fEnergy == curve[i].fEnergy) throw std::runtime_error("Duplicate energy in a detector/source curve: " + std::to_string(curve[i].fEnergy));
+        if (curve[i - 1].fEnergy == curve[i].fEnergy) throw std::runtime_error("Duplicate energy " + std::to_string(curve[i].fEnergy) + " for " + context);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Read detector counts and construct intensity-corrected source curves.
 Experiment_t ReadExperimentalData(const std::string& path)
 {
-    std::ifstream input(path);
-    if (!input) throw std::runtime_error("Cannot open experimental CSV: " + path);
-    std::string line;
-    if (!std::getline(input, line)) throw std::runtime_error("Empty experimental CSV: " + path);
-    const auto       fields       = ParseCSVRow(line);
-    const auto       columns      = BuildColumnIndex(fields);
+    const auto       table        = ReadCSV(path, "experimental CSV");
+    const auto&      fields       = table.fHeader;
+    const auto&      columns      = table.fColumns;
     const auto       energy       = FindColumn(columns, "Gamma Energy (keV)");
     const auto       energyUnc    = FindColumn(columns, "Energy Unc. (keV)");
     const auto       intensity    = FindColumn(columns, "Intensity (%)");
     const auto       intensityUnc = FindColumn(columns, "σ(I) (%)");
     const auto       source       = FindColumn(columns, "Source");
     const std::regex detectorPattern(R"(^([CB][0-9]+)(\+[CB][0-9]+)*$|^[A-Za-z]{1,2}$)");
+    const std::regex groupPattern(R"(^C[0-9]+(\+C[0-9]+)*$|^B[0-9]+(\+B[0-9]+)*$|^[A-Za-z]{1,2}$)");
     Experiment_t     result;
     for (size_t i = source + 1; i < fields.size(); ++i)
     {
         const auto& name = fields[i];
         if (std::regex_match(name, detectorPattern))
         {
+            if (!std::regex_match(name, groupPattern)) throw std::runtime_error("Mixed or invalid detector group: " + name);
             FindColumn(columns, name + " Unc.");
             result.fDetectors.push_back(name);
         }
     }
     if (result.fDetectors.empty()) throw std::runtime_error("No detector columns in " + path);
 
-    size_t row = 1;
-    while (std::getline(input, line))
+    for (const auto& [context, values] : table.fRows)
     {
-        ++row;
-        if (TrimWhitespace(line).empty()) continue;
-        const auto values  = ParseCSVRow(line);
-        const auto context = path + ":" + std::to_string(row);
-        if (values.size() != fields.size()) throw std::runtime_error("Wrong number of fields in " + context);
         const double e           = ParseNumber(values[energy], context);
         const double de          = ParseNumber(values[energyUnc], context);
         const double probability = ParseNumber(values[intensity], context) / 100.0;
@@ -165,9 +185,9 @@ Experiment_t ReadExperimentalData(const std::string& path)
         }
     }
     for (auto& detector : result.fRaw)
-        for (auto& sourceCurve : detector.second) SortCurveByEnergy(sourceCurve.second);
+        for (auto& sourceCurve : detector.second) SortCurveByEnergy(sourceCurve.second, detector.first + " " + sourceCurve.first);
     for (auto& detector : result.fCorrected)
-        for (auto& sourceCurve : detector.second) SortCurveByEnergy(sourceCurve.second);
+        for (auto& sourceCurve : detector.second) SortCurveByEnergy(sourceCurve.second, detector.first + " " + sourceCurve.first);
     return result;
 }
 
@@ -175,12 +195,8 @@ Experiment_t ReadExperimentalData(const std::string& path)
 /// Read run exposures keyed by the exact experimental source name.
 SourceExposures_t ReadSourceExposures(const std::string& path)
 {
-    std::ifstream input(path);
-    if (!input) throw std::runtime_error("Cannot open source exposure CSV: " + path);
-    std::string line;
-    if (!std::getline(input, line)) throw std::runtime_error("Empty source exposure CSV: " + path);
-    const auto fields = ParseCSVRow(line);
-    const auto columns = BuildColumnIndex(fields);
+    const auto table = ReadCSV(path, "source exposure CSV");
+    const auto& columns = table.fColumns;
     const auto source = FindColumn(columns, "source");
     const auto activity = FindColumn(columns, "activity_bq");
     const auto activityError = FindColumn(columns, "activity_uncertainty_bq");
@@ -189,14 +205,8 @@ SourceExposures_t ReadSourceExposures(const std::string& path)
     const auto liveError = FindColumn(columns, "live_fraction_uncertainty");
     const auto status = FindColumn(columns, "status");
     SourceExposures_t result;
-    size_t row = 1;
-    while (std::getline(input, line))
+    for (const auto& [context, values] : table.fRows)
     {
-        ++row;
-        if (TrimWhitespace(line).empty()) continue;
-        const auto values = ParseCSVRow(line);
-        const auto context = path + ":" + std::to_string(row);
-        if (values.size() != fields.size()) throw std::runtime_error("Wrong number of fields in " + context);
         SourceExposure_t exposure;
         exposure.fStatus = values[status];
         if (values[source].empty() ||
@@ -221,9 +231,6 @@ SourceExposures_t ReadSourceExposures(const std::string& path)
     if (result.empty()) throw std::runtime_error("No source exposures in " + path);
     return result;
 }
-
-/// Interpolate a curve and its uncertainty without extrapolating.
-bool InterpolateCurve(const Curve_t& curve, double x, double& y, double& ey);
 
 ////////////////////////////////////////////////////////////////////////////////
 /// Accumulate inverse-variance weighted log ratios over interpolated overlaps.
@@ -301,12 +308,8 @@ AbsoluteEfficiencies_t CalculateAbsoluteEfficiencies(const Sources_t& corrected,
 /// Read simulated clover and CeBr efficiency curves.
 Simulations_t ReadSimulationData(const std::string& path)
 {
-    std::ifstream input(path);
-    if (!input) throw std::runtime_error("Cannot open simulation CSV: " + path);
-    std::string line;
-    if (!std::getline(input, line)) throw std::runtime_error("Empty simulation CSV: " + path);
-    const auto       fields      = ParseCSVRow(line);
-    const auto       columns     = BuildColumnIndex(fields);
+    const auto       table       = ReadCSV(path, "simulation CSV");
+    const auto&      columns     = table.fColumns;
     const auto       energy      = FindColumn(columns, "energy");
     const auto       detector    = FindColumn(columns, "detector");
     const auto       type        = FindColumn(columns, "area_type");
@@ -315,14 +318,8 @@ Simulations_t ReadSimulationData(const std::string& path)
     const std::regex clover(R"(^[CB][0-9]+$)");
     const std::regex cebr(R"(^[A-Za-z]{1,2}$)");
     Simulations_t    result;
-    size_t           row = 1;
-    while (std::getline(input, line))
+    for (const auto& [context, values] : table.fRows)
     {
-        ++row;
-        if (TrimWhitespace(line).empty()) continue;
-        const auto values  = ParseCSVRow(line);
-        const auto context = path + ":" + std::to_string(row);
-        if (values.size() != fields.size()) throw std::runtime_error("Wrong number of fields in " + context);
         const bool isClover = std::regex_match(values[detector], clover);
         const bool isCebr   = std::regex_match(values[detector], cebr);
         if ((!isClover || (values[type] != "sum" && values[type] != "addback")) && (!isCebr || values[type] != "single")) continue;
@@ -334,12 +331,12 @@ Simulations_t ReadSimulationData(const std::string& path)
     }
     if (result.empty()) throw std::runtime_error("No detector simulation curves in " + path);
     for (auto& detector : result)
-        for (auto& type : detector.second) SortCurveByEnergy(type.second);
+        for (auto& type : detector.second) SortCurveByEnergy(type.second, detector.first + " " + type.first + " simulation");
     return result;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Interpolate a curve and its uncertainty without extrapolating.
+/// Interpolate a curve and its uncertainty log-log (linear if a value is not positive) without extrapolating.
 bool InterpolateCurve(const Curve_t& curve, double x, double& y, double& ey)
 {
     if (curve.empty() || x < curve.front().fEnergy || x > curve.back().fEnergy) return false;
@@ -353,6 +350,14 @@ bool InterpolateCurve(const Curve_t& curve, double x, double& y, double& ey)
     if (it == curve.begin() || it == curve.end()) return false;
     const auto&  a = *(it - 1);
     const auto&  b = *it;
+    if (a.fValue > 0 && b.fValue > 0)
+    {
+        // Efficiencies are close to power laws: interpolate log(value) linearly in log(energy).
+        const double s = std::log(x / a.fEnergy) / std::log(b.fEnergy / a.fEnergy);
+        y              = std::exp((1 - s) * std::log(a.fValue) + s * std::log(b.fValue));
+        ey             = y * std::hypot((1 - s) * a.fValueError / a.fValue, s * b.fValueError / b.fValue);
+        return true;
+    }
     const double t = (x - a.fEnergy) / (b.fEnergy - a.fEnergy);
     y              = (1 - t) * a.fValue + t * b.fValue;
     ey             = std::hypot((1 - t) * a.fValueError, t * b.fValueError);
@@ -504,6 +509,13 @@ void WriteSourcePlot(TDirectory* dir, const std::string& name, const std::string
         fitRange << std::setprecision(17) << "data_min_keV=" << fit->fDataMin << "; data_max_keV=" << fit->fDataMax
                  << "; display_max_keV=" << fit->fFunction->GetXmax();
         TNamed((name + "_radware_fit_range").c_str(), fitRange.str().c_str()).Write();
+        if (!fit->fPassedChecks)
+            std::cerr << "Warning: " << title << " no RadWare fit had a reliable covariance and positive branches up to "
+                      << fit->fFunction->GetXmax() << " keV; using the lowest-chi2 fit without these checks. Inspect it before use."
+                      << std::endl;
+        if (fit->fBandOmitted)
+            std::cerr << "Warning: " << title << " RadWare uncertainty band omitted at " << fit->fBandOmitted
+                      << " energies (non-positive branch or invalid covariance)." << std::endl;
         if (fit->fResult->CovMatrixStatus() == 2)
             std::cerr << "Warning: " << title
                       << " RadWare covariance was forced positive definite; parameter uncertainties may be unreliable."
@@ -581,16 +593,14 @@ void WriteDetectorPlots(TDirectory* parent, const std::string& name, const Simul
     WriteSourcePlot(dir, "raw_counts", name + " raw counts;Energy (keV);Peak counts", raw->second, nullptr, 1, false, {}, debug);
     const auto corrected = experiment.fCorrected.find(name);
     if (corrected == experiment.fCorrected.end()) throw std::runtime_error("Missing corrected data for " + name);
-    const auto aligned = AlignSourceCurves(corrected->second);
-    const auto addback = curves.find("addback");
-    const auto single  = curves.find("single");
-    const auto fit     = addback != curves.end() ? addback : single;
+    const auto absolute = exposures ? CalculateAbsoluteEfficiencies(corrected->second, *exposures) : AbsoluteEfficiencies_t{};
+    const auto aligned  = AlignSourceCurves(corrected->second);
+    auto fit = curves.find("addback");
+    if (fit == curves.end()) fit = curves.find("single");
     if (fit == curves.end()) throw std::runtime_error("No addback/single simulation to scale for " + name);
     const double scale = CalculateSimulationScale(aligned.fCurves, fit->second);
-    try {
-        WriteSourcePlot(dir, "relative", name + " relative intensity-corrected counts;Energy (keV);Relative counts / gamma emission probability",
-                        aligned.fCurves, &curves, scale, radwareFit, fitOptions, debug);
-    } catch (const std::runtime_error& error) { throw std::runtime_error("Detector " + name + ": " + error.what()); }
+    WriteSourcePlot(dir, "relative", name + " relative intensity-corrected counts;Energy (keV);Relative counts / gamma emission probability",
+                    aligned.fCurves, &curves, scale, radwareFit, fitOptions, debug);
     std::ostringstream metadata;
     metadata.precision(17);
     metadata << "reference=" << aligned.fReference << "; simulation_scale=" << scale << "; simulation_scale_curve=" << fit->first;
@@ -599,12 +609,9 @@ void WriteDetectorPlots(TDirectory* parent, const std::string& name, const Simul
     TNamed("normalization", metadata.str().c_str()).Write();
     if (exposures)
     {
-        const auto absolute = CalculateAbsoluteEfficiencies(corrected->second, *exposures);
         const double absoluteScale = CalculateSimulationScale(absolute.fCurves, fit->second);
-        try {
-            WriteSourcePlot(dir, "absolute", name + " absolute efficiency;Energy (keV);Full-energy peak efficiency",
-                            absolute.fCurves, &curves, absoluteScale, radwareFit, fitOptions, debug);
-        } catch (const std::runtime_error& error) { throw std::runtime_error("Detector " + name + ": " + error.what()); }
+        WriteSourcePlot(dir, "absolute", name + " absolute efficiency;Energy (keV);Full-energy peak efficiency",
+                        absolute.fCurves, &curves, absoluteScale, radwareFit, fitOptions, debug);
         std::ostringstream simulationMetadata;
         simulationMetadata << std::setprecision(17) << "simulation_scale=" << absoluteScale
                            << "; simulation_scale_curve=" << fit->first;
@@ -655,33 +662,10 @@ void EfficiencyPlots::WriteEfficiencyPlots(const std::string& rawFile, const std
     }
     const auto exposures = sourceInfoFile.empty() ? SourceExposures_t{} : ReadSourceExposures(sourceInfoFile);
     const auto* exposurePtr = sourceInfoFile.empty() ? nullptr : &exposures;
-    if (exposurePtr)
-    {
-        for (const auto& detector : experiment.fCorrected)
-        {
-            try { CalculateAbsoluteEfficiencies(detector.second, exposures); }
-            catch (const std::runtime_error& error) { throw std::runtime_error("Detector " + detector.first + ": " + error.what()); }
-        }
-        for (const auto& source : exposures)
-            if (source.second.fStatus == "example")
-                std::cerr << "Warning: example exposure values used for " << source.first
-                          << "; absolute efficiencies are illustrative only." << std::endl;
-    }
-    // Validate inputs and alignments before opening the output.
-    for (const auto& detector : experiment.fDetectors)
-    {
-        const auto curves = CombineDetectorSimulations(detector, simulation);
-        const auto source = experiment.fCorrected.find(detector);
-        if (source != experiment.fCorrected.end())
-        {
-            const auto aligned = AlignSourceCurves(source->second);
-            const auto addback = curves.find("addback");
-            const auto single  = curves.find("single");
-            const auto fit     = addback != curves.end() ? addback : single;
-            if (fit == curves.end()) throw std::runtime_error("No addback/single simulation for " + detector);
-            CalculateSimulationScale(aligned.fCurves, fit->second);
-        }
-    }
+    for (const auto& source : exposures)
+        if (source.second.fStatus == "example")
+            std::cerr << "Warning: example exposure values used for " << source.first
+                      << "; absolute efficiencies are illustrative only." << std::endl;
     std::unique_ptr<TFile> output(TFile::Open(outputFile.c_str(), "RECREATE"));
     if (!output || output->IsZombie()) throw std::runtime_error("Cannot create output: " + outputFile);
     if (attenuation)
@@ -691,18 +675,14 @@ void EfficiencyPlots::WriteEfficiencyPlots(const std::string& rawFile, const std
         TObjString(attenuationData.fPositionCSV.c_str()).Write("attenuation_positions_csv");
         TObjString(attenuationData.fCoefficientCSV.c_str()).Write("attenuation_coefficients_csv");
     }
-    const std::regex crossName(R"(^C[0-9]+$)");
-    const std::regex backName(R"(^B[0-9]+$)");
-    for (const auto& detector : simulation) { WriteDetectorPlots(output.get(), detector.first, simulation, experiment, exposurePtr, radwareFit, fitOptions, debug, attenuationMetadata); }
+    const auto write = [&](const std::string& detector) {
+        try { WriteDetectorPlots(output.get(), detector, simulation, experiment, exposurePtr, radwareFit, fitOptions, debug, attenuationMetadata); }
+        catch (const std::runtime_error& error) { throw std::runtime_error("Detector " + detector + ": " + error.what()); }
+    };
+    for (const auto& detector : simulation) write(detector.first);
+    // Pairs, plus any experimental detector without a simulation (which fails with "Missing simulation").
     for (const auto& detector : experiment.fDetectors)
-    {
-        if (detector.find('+') == std::string::npos) continue;
-        const auto parts   = SplitDetectorComponents(detector);
-        const bool isCross = std::regex_match(parts.front(), crossName);
-        for (const auto& part : parts)
-            if (!std::regex_match(part, isCross ? crossName : backName)) throw std::runtime_error("Mixed or invalid detector group: " + detector);
-        WriteDetectorPlots(output.get(), detector, simulation, experiment, exposurePtr, radwareFit, fitOptions, debug, attenuationMetadata);
-    }
+        if (!simulation.count(detector)) write(detector);
     output->Write();
     if (output->TestBit(TFile::kWriteError)) throw std::runtime_error("Error writing output ROOT file");
     output->Close();

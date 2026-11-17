@@ -1,5 +1,46 @@
 # Efficiency Toolkit
 
+## Quick example: every option
+
+Run from the efficiency calibration directory (the parent of
+`EfficiencyToolkit/`). Each option is explained in the sections below.
+
+```sh
+# Simulation: sort trees into histograms, then build the efficiency curves.
+./EfficiencyToolkit/bin/get_sim_efficiencies --sort --curves \
+  --trees trees \
+  --histograms hists \
+  --tree-name edep \
+  --output data/70Ge_cloverarray.eff.root \
+  --threads 4 \
+  --primaries 1e7
+
+# Experimental curves: relative and absolute efficiencies with capsule
+# attenuation, RadWare fits, and debug graphs.
+./EfficiencyToolkit/bin/make_eff_curves \
+  --raw data/152Eu-56Co-60Co_RawCounts.csv \
+  --simulation data/70Ge_cloverarray.eff.csv \
+  --source-info data/source_exposure_example.csv \
+  --capsules data/source_capsules_template.csv \
+  --detector-positions data/detector_positions_template.csv \
+  --attenuation-coefficients data/attenuation_coefficients_template.csv \
+  --radware-fit \
+  --radware-b 1 \
+  --radware-g 20 \
+  --radware-scale 1e7 \
+  --debug \
+  --output all_options.root
+```
+
+`--radware-b` and `--radware-scale` replace automatic choices (a fitted B and
+a per-fit scale); omit them unless you need fixed values. With a fixed scale,
+expect fallback warnings for fits it does not suit (see
+[RadWare efficiency fit](#radware-efficiency-fit)). The `data/` exposure and
+attenuation files contain example or template values; check them before
+scientific use.
+
+## Building
+
 Build with a C++ compiler, ROOT (including `root-config`), and the Boost
 Program Options development library:
 
@@ -18,7 +59,7 @@ are located:
 ./EfficiencyToolkit/bin/make_eff_curves
 ```
 
-By default this reads `data/156Eu-56Co-60Co_RawCounts.csv` and
+By default this reads `data/152Eu-56Co-60Co_RawCounts.csv` and
 `data/70Ge_cloverarray.eff.csv`, and creates
 `efficiency_curves/efficiency_plots.root`. To choose different files:
 
@@ -138,7 +179,9 @@ counts are assumed to be addback; the sum simulation curve is also shown for
 comparison. Existing raw and relative plots remain unchanged.
 
 Run the absolute-efficiency integration and input-validation checks from the
-project directory with `make -C EfficiencyToolkit test`.
+project directory with `make -C EfficiencyToolkit test`. The tests read a frozen
+copy of the raw counts, `tests/raw_counts_test.csv`, so editing `data/` does
+not change their expected values; the simulation CSV is still read from `data/`.
 
 ## Relative normalization
 
@@ -150,12 +193,14 @@ These are **relative**, not absolute, efficiencies:
    Count and intensity uncertainties are propagated independently. If capsule
    attenuation is enabled, correct the intensity-adjusted counts before alignment.
 2. Select the source with the most measured points for that detector as the
-   reference. Linearly interpolate its corrected counts at the other sources'
-   energies, without extrapolation. For each other source, calculate a single
+   reference. Interpolate its corrected counts log-log (linear in log energy
+   and log value) at the other sources' energies, without extrapolation. All
+   curve interpolation in the program is log-log, falling back to linear only
+   between points with a non-positive value. For each other source, calculate a single
    multiplicative factor from the inverse-variance weighted mean of the log
    ratios over overlapping energies. Each source must overlap the reference.
 3. Fit one scale for the simulated addback curve to the aligned experimental
-   points, using experimental point uncertainties as weights and linear
+   points, using experimental point uncertainties as weights and log-log
    interpolation within the simulated energy range. For CeBr, use the single
    curve. Apply the same scale to both simulated clover curves.
 
@@ -264,18 +309,24 @@ saved as its eighth parameter; the output is divided by that same value.
 By default it is chosen separately for each fit so the largest input value is
 10,000 after scaling. This choice affects the parameterization and fitted
 shape, not just the units. Use `--radware-scale N` to fix a different positive
-scale for every fit; it must work for both relative and absolute values when
-both are fitted. The stored parameters are not directly usable as a RadWare
+scale for every fit. Because relative and absolute values differ by many orders
+of magnitude, one fixed scale often suits only one of them; the other fit then
+falls back as described below, with a warning. The stored parameters are not directly usable as a RadWare
 `.eff` file without accounting for this external scale.
 
 By default `C=0` and `G=20` are fixed, while `A`, `B`, `D`, `E`, and `F`
 are fitted. The fit tries multiple starting values for B and retains the
-converged, positive-branch solution with the lowest chi-square. Set a different
+lowest-chi-square solution that converged with a usable covariance matrix and
+positive branches from the lowest data energy to the end of the plotted range.
+If no solution passes these checks, the run continues with the lowest-chi-square
+fit that produced a result and prints a warning; its uncertainty band omits any
+energies where a branch is non-positive or the covariance is invalid (another
+warning reports how many). Such fits need inspection before use. Set a different
 fixed G with `--radware-g`, or fix B with `--radware-b` (for example,
 `--radware-b 1` reproduces the earlier fixed-slope approach). Fixing B can be
 useful when there are too few low-energy data to constrain the turnover.
-At least six points are required when B is free, or five when it is fixed;
-the fit also requires a usable covariance matrix. The fit itself uses only the
+At least six points are required when B is free, or five when it is fixed.
+The fit itself uses only the
 observed energy range, but the plotted and saved function extends from the
 lowest data energy to 8000 keV (or the highest data energy if greater). Values
 above the data are extrapolations and are not validated by the measurements.
@@ -312,9 +363,14 @@ The separate `get_sim_efficiencies` executable requires explicit actions:
 ```
 
 By default, sorting reads `trees/gamma.NNNNN.root` (tree `edep`) and writes
-histograms to `hists/`. Curve generation reads all matching histogram files in
-that directory and writes `data/70Ge_cloverarray.eff.root` and the adjacent
+histograms to `hists/`. Curve generation reads all matching
+`gamma.NNNNN.hists.root` files in that directory and writes
+`data/70Ge_cloverarray.eff.root` and the adjacent
 `data/70Ge_cloverarray.eff.csv`, the simulation input to `make_eff_curves`.
+Efficiency is the full-energy peak area divided by `--primaries`, the number of
+simulated primary gammas per energy (default 1e7). The trees store only events
+that deposit energy, so this cannot be taken from the tree entry count; set it
+whenever the simulation is rerun with a different number of primaries.
 Use `--trees`, `--histograms`, `--tree-name`, `--output`, and `--threads` to
 choose other paths or settings; see `--help`. Paths are relative to the
 current working directory. When sorting only a subset, use a separate

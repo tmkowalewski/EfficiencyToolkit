@@ -45,7 +45,7 @@ bin/check_radware: tests/check_radware.cpp src/radware_fit.cpp include/radware_f
 bin/check_plot_output: tests/check_plot_output.cpp | bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(LDFLAGS) $(LDLIBS) -o $@
 
-bin/check_attenuation: tests/check_attenuation.cpp src/attenuation.cpp src/efficiency_plots.cpp src/radware_fit.cpp include/attenuation.hpp | bin
+bin/check_attenuation: tests/check_attenuation.cpp src/attenuation.cpp src/efficiency_plots.cpp src/radware_fit.cpp include/attenuation.hpp include/efficiency_plots.hpp include/radware_fit.hpp | bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/check_attenuation.cpp src/attenuation.cpp src/efficiency_plots.cpp src/radware_fit.cpp $(LDFLAGS) $(LDLIBS) -o $@
 
 bin/check_simulation_scale: tests/check_simulation_scale.cpp | bin

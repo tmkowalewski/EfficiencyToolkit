@@ -64,7 +64,19 @@ std::vector<std::string> ParseCSVRow(const std::string& line);
 std::map<std::string, size_t> BuildColumnIndex(const std::vector<std::string>& fields);
 size_t FindColumn(const std::map<std::string, size_t>& columns, const std::string& name);
 double ParseNumber(const std::string& text, const std::string& context);
+
+/// A CSV file: header, column index, non-blank rows with "path:line" context, and raw content.
+struct CSVTable_t {
+   std::vector<std::string> fHeader;
+   std::map<std::string, size_t> fColumns;
+   std::vector<std::pair<std::string, std::vector<std::string>>> fRows;
+   std::string fContent;
+};
+
+/// Read a CSV and check that every row has as many fields as the header.
+CSVTable_t ReadCSV(const std::string& path, const std::string& description);
 bool InterpolateCurve(const Curve_t& curve, double x, double& y, double& ey);
+void SortCurveByEnergy(Curve_t& curve, const std::string& context);
 std::vector<std::string> SplitDetectorComponents(const std::string& name);
 
 /// Read the input data and write the detector plots to a ROOT file.

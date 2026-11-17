@@ -51,7 +51,7 @@ int main(int argc, char** argv)
         CheckNear(eu.GetPointY(0), expected, "Eu efficiency");
         CheckNear(eu.GetErrorY(0), expectedError, "Eu uncertainty");
         auto& co = RequireGraph(absolute, "C1+C5/absolute_56Co");
-        CheckNear(co.GetPointY(0), 18659.0 / (0.00191 * 2000000 * 30000 * 0.9), "Co efficiency");
+        CheckNear(co.GetPointY(0), 34222.0 / (0.00311 * 2000000 * 30000 * 0.9), "Co efficiency");
         RequireGraph(absolute, "C1+C5/absolute_60Co");
         if (absolute.Get("C1/absolute")) throw std::runtime_error("Unexpected absolute plot without data");
         auto* metadata = absolute.Get<TNamed>("C1+C5/absolute_exposure");
@@ -73,9 +73,10 @@ int main(int argc, char** argv)
                 for (int j = 0; j + 1 < reference->GetN(); ++j)
                 {
                     if (x < reference->GetPointX(j) || x > reference->GetPointX(j + 1)) continue;
-                    const double t = (x - reference->GetPointX(j)) / (reference->GetPointX(j + 1) - reference->GetPointX(j));
-                    const double y = (1 - t) * reference->GetPointY(j) + t * reference->GetPointY(j + 1);
-                    const double error = std::hypot((1 - t) * reference->GetErrorY(j), t * reference->GetErrorY(j + 1));
+                    const double t = std::log(x / reference->GetPointX(j)) / std::log(reference->GetPointX(j + 1) / reference->GetPointX(j));
+                    const double y = std::pow(reference->GetPointY(j), 1 - t) * std::pow(reference->GetPointY(j + 1), t);
+                    const double error = y * std::hypot((1 - t) * reference->GetErrorY(j) / reference->GetPointY(j),
+                                                        t * reference->GetErrorY(j + 1) / reference->GetPointY(j + 1));
                     const double value = counts[i] / probabilities[i];
                     const double relError = std::hypot(countErrors[i] / counts[i], probabilityErrors[i] / probabilities[i]);
                     const double weight = 1 / (relError * relError + std::pow(error / y, 2));

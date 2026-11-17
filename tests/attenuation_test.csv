@@ -1,0 +1,3 @@
+material,energy_keV,mass_attenuation_cm2_g
+test,100,0.4
+test,10000,0.04
